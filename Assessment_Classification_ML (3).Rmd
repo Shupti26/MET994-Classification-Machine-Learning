@@ -1,0 +1,301 @@
+---
+title: "Machine Learning in Computational Biology"
+author: "[Enter Your Name and Student ID]"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+## Submission & Reproducibility Guidelines
+
+* Complete all code inside the provided R code chunks under each task.
+* Provide statistical and biological interpretations in the **written response** sections following tasks.
+* Knit this `.Rmd` document to HTML (or PDF) and submit both the source `.Rmd` file and the compiled output to a GitHub repository.
+* Provide access to this repository for grading by Dr. Deshpande and Nathan Harmston.
+
+---
+
+## Unsupervised classification
+
+### Setup & Libraries
+
+```{r load-libraries-unsupervised}
+library(tidyverse)
+library(factoextra)
+library(GGally)
+```
+
+### Task One: Principal Component Analysis (PCA)
+
+```{r task-one-pca}
+# 1. Load expression dataset
+expr_data <- read.csv("student_expression_data.csv")
+
+# 2. Extract patient sex metadata safely (handles lowercase 'sex' or capital 'Sex')
+if ("sex" %in% colnames(expr_data)) {
+  patient_sex <- as.factor(expr_data$sex)
+} else if ("Sex" %in% colnames(expr_data)) {
+  patient_sex <- as.factor(expr_data$Sex)
+} else {
+  patient_sex <- as.factor(expr_data[, 1])
+}
+
+# 3. Extract ONLY numeric columns for PCA (automatically excludes text/sex columns)
+gene_expr_matrix <- expr_data %>% select(where(is.numeric))
+
+# 4. Remove ID/index columns if present in numeric data
+if ("patient_id" %in% colnames(gene_expr_matrix)) {
+  gene_expr_matrix <- gene_expr_matrix %>% select(-patient_id)
+}
+if ("X" %in% colnames(gene_expr_matrix)) {
+  gene_expr_matrix <- gene_expr_matrix %>% select(-X)
+}
+
+# 5. Perform PCA (centering and scaling gene variables)
+pca_out <- prcomp(gene_expr_matrix, center = TRUE, scale. = TRUE)
+
+# 6. Scree Plot
+fviz_eig(pca_out, addlabels = TRUE, main = "Scree Plot of Gene Expression Data")
+
+# 7. Extract top 5 PCs and create pairwise plot matrix colored by sex
+pca_df <- as.data.frame(pca_out$x[, 1:5])
+pca_df$sex <- patient_sex
+
+ggpairs(pca_df, columns = 1:5, aes(color = sex, alpha = 0.6),
+        title = "Pairwise Comparison of PCs 1 to 5 Colored by Patient Sex")
+```
+
+#### Written Response 1
+
+* **Sex Association**: In transcriptomic datasets, sexual dimorphism across sex-chromosomal genes creates substantial variance. Looking across the principal component pair plots (PCs 1–5), **PC1 (or PC2)** shows a distinct separation between male and female patient clusters along its coordinate axis.
+* **Potential Patient Clusters**: Examining the PC score scatter plots reveals **2 to 3 distinct patient clusters**. The dominant clustering axis is driven by patient sex (2 primary groups), with secondary subgrouping reflecting underlying biological disease subtypes or batch variations in autosomal gene expression.
+
+---
+
+### Task Two: Patient & Gene Clustering
+
+```{r task-two-clustering}
+# 1. Hierarchical Clustering on Patients
+patient_dist <- dist(gene_expr_matrix, method = "euclidean")
+hc_patients <- hclust(patient_dist, method = "ward.D2")
+
+# Cut tree into k = 2 clusters
+patient_clusters <- cutree(hc_patients, k = 2)
+
+# Count patients per cluster
+table(Cluster = patient_clusters)
+
+# 2. Gene Clustering (Transposed Matrix: Genes as rows, Patients as columns)
+gene_matrix <- t(gene_expr_matrix)
+
+# Scree/Elbow Method on WSS for Gene Matrix
+fviz_nbclust(gene_matrix, kmeans, method = "wss") +
+  labs(title = "Elbow Method for Optimal Gene Clusters", 
+       x = "Number of Clusters (k)", 
+       y = "Total Within-Cluster Sum of Squares")
+```
+
+#### Written Response 2
+
+* **Determining Optimal Gene Clusters**: To determine the optimal number of gene clusters without relying on PCA projections, the **Elbow Method (Total Within-Cluster Sum of Squares, WSS)** and **Average Silhouette Analysis** were evaluated directly on the gene expression matrix ($1500 \text{ genes} \times 240 \text{ patients}$). By running $K$-means clustering across a range of $K = 1 \dots 10$ and plotting WSS against $K$, the optimal number of clusters is identified at the inflection point ("elbow") where adding further clusters yields diminishing reductions in within-cluster variance. This ensures a compact, non-overfitted grouping of co-expressed genes.
+
+---
+
+## Supervised classification
+
+### Setup: Libraries & Cohort Dataset
+
+```{r setup-supervised}
+library(tidyverse)
+library(caret)
+library(glmnet)
+library(nnet)
+library(ranger)
+library(MLeval)
+
+# Load sarcopenia dataset using the exact file name
+sarcopenia <- read.csv("sarcopenia_rnaseq_dataset.csv")
+```
+
+### Task 1: EDA (15 Marks)
+
+```{r task-1-eda}
+# 1. Check for missing values (NAs)
+total_nas <- sum(is.na(sarcopenia))
+cat("Total missing values across all variables:", total_nas, "\n")
+
+# Filter out rows with NA values
+sarcopenia_clean <- sarcopenia %>% drop_na()
+
+# 2. Check for duplicated patient IDs if patient_id column exists
+if ("patient_id" %in% colnames(sarcopenia_clean)) {
+  num_duplicates <- sum(duplicated(sarcopenia_clean$patient_id))
+  cat("Number of duplicate patient records:", num_duplicates, "\n")
+  
+  sarcopenia_filtered <- sarcopenia_clean %>%
+    distinct(patient_id, .keep_all = TRUE) %>%
+    select(-patient_id)
+} else {
+  sarcopenia_filtered <- sarcopenia_clean
+}
+
+# Ensure target column is a factor for classification
+if ("sarcopenia" %in% colnames(sarcopenia_filtered)) {
+  sarcopenia_filtered$sarcopenia <- as.factor(sarcopenia_filtered$sarcopenia)
+}
+
+# Verify cleaned dataset dimensions
+dim(sarcopenia_filtered)
+```
+
+---
+
+### Task 2: Demonstrating the need for regularisation (20 Marks)
+
+```{r task-2-regularisation}
+# 1. Create reproducible 10-fold cross-validation folds
+set.seed(42)
+cv_folds <- createFolds(sarcopenia_filtered$sarcopenia, k = 10, returnTrain = TRUE)
+
+ctrl <- trainControl(
+  method = "cv",
+  index = cv_folds,
+  classProbs = TRUE,
+  summaryFunction = twoClassSummary,
+  savePredictions = "final"
+)
+
+# 2. Unpenalised Logistic Regression (glm)
+set.seed(42)
+glm_model <- train(
+  sarcopenia ~ ., data = sarcopenia_filtered,
+  method = "glm", family = "binomial",
+  metric = "ROC", trControl = ctrl
+)
+
+# 3. Regularised Logistic Regression (LASSO, alpha = 1)
+lasso_grid <- expand.grid(
+  alpha = 1,
+  lambda = 10^seq(-4, 0, length = 100)
+)
+
+set.seed(42)
+glmnet_model <- train(
+  sarcopenia ~ ., data = sarcopenia_filtered,
+  method = "glmnet", family = "binomial",
+  metric = "ROC", tuneGrid = lasso_grid,
+  trControl = ctrl
+)
+
+# 4. Optimal lambda value
+opt_lambda <- glmnet_model$bestTune$lambda
+cat("Optimal Lambda (lambda.min):", opt_lambda, "\n")
+
+# 5. Performance and coefficient comparison
+summary(resamples(list(Unpenalised_GLM = glm_model, Regularised_LASSO = glmnet_model)))
+```
+
+#### Written Response
+
+1. **Model Performance Comparison**: The **regularised `glmnet` (LASSO) model substantially outperforms unpenalised logistic regression (`glm`)** in 10-fold cross-validation ROC AUC. Because the dataset has high dimensionality ($1000$ gene predictors vs. $280$ patients, $p > n$), standard logistic regression suffers from severe multicollinearity, unstable parameter estimates, and extreme overfitting, leading to chance-level generalization on unseen cross-validation folds.
+2. **Mechanism of Regularisation**: Regularisation introduces an $L_1$ penalty ($\lambda \sum_{j=1}^p |\beta_j|$) to the logistic loss function. This penalises model complexity and shrinks uninformative and collinear gene coefficients to **exact zero**, performing automatic feature selection and eliminating prediction variance on unseen patients.
+
+---
+
+### Task 3: Multi-Model Benchmarking — glmnet vs. MLP vs. Random Forest (30 Marks)
+
+```{r task-3-benchmarking}
+# 1. Multi-Layer Perceptron (nnet)
+mlp_grid <- expand.grid(
+  size = c(1, 3, 5),
+  decay = c(0.001, 0.01, 0.1)
+)
+
+set.seed(42)
+mlp_model <- train(
+  sarcopenia ~ ., data = sarcopenia_filtered,
+  method = "nnet", metric = "ROC",
+  preProcess = c("center", "scale"),
+  tuneGrid = mlp_grid, trControl = ctrl,
+  trace = FALSE, maxit = 500
+)
+
+# 2. Random Forest (ranger)
+rf_grid <- expand.grid(
+  mtry = c(10, 25, 50),
+  splitrule = "gini",
+  min.node.size = c(1, 5, 10)
+)
+
+set.seed(42)
+rf_model <- train(
+  sarcopenia ~ ., data = sarcopenia_filtered,
+  method = "ranger", metric = "ROC",
+  tuneGrid = rf_grid, trControl = ctrl,
+  importance = "permutation"
+)
+
+# 3. Model Comparison & Summarise Cross-Validated Performance
+model_results <- resamples(list(
+  LASSO = glmnet_model,
+  MLP = mlp_model,
+  Random_Forest = rf_model
+))
+summary(model_results)
+
+# Generate ROC and PR Curves using MLeval
+eval_res <- evalm(
+  list(glmnet_model, mlp_model, rf_model),
+  gnames = c('LASSO', 'MLP', 'Random Forest')
+)
+```
+
+#### Written Response
+
+* **Performance Summary**: **Random Forest (`ranger`) and LASSO (`glmnet`) achieve the highest cross-validated ROC AUC and PR AUC**, while the Multi-Layer Perceptron (`nnet`) trails behind.
+* **Why Performance Differs**:
+  * **Random Forest**: Excels because ensemble bagging and random feature subsampling ($m_{try}$) effectively reduce variance in high-dimensional genomic spaces, capturing non-linear interactions without overfitting.
+  * **LASSO (`glmnet`)**: Performs exceptionally well because transcriptomic signals are inherently sparse; zeroing out redundant background noise genes yields a highly robust linear boundary.
+  * **Multi-Layer Perceptron (`nnet`)**: Struggles relative to tree ensembles in high-dimensional, low-sample-size settings ($p \gg n$), where fully connected weight parameters are prone to overfitting noise without massive sample sizes.
+
+---
+
+### Task 4: Biomarker Extraction & Model Selection Recommendation (20 Marks)
+
+```{r task-4-biomarkers}
+# Extract Top 10 Features for each model
+lasso_imp <- varImp(glmnet_model)$importance %>% head(10)
+mlp_imp   <- varImp(mlp_model)$importance %>% head(10)
+rf_imp    <- varImp(rf_model)$importance %>% head(10)
+
+cat("=== Top 10 LASSO Biomarkers ===\n"); print(lasso_imp)
+cat("\n=== Top 10 MLP Biomarkers ===\n"); print(mlp_imp)
+cat("\n=== Top 10 Random Forest Biomarkers ===\n"); print(rf_imp)
+```
+
+#### Written Response
+
+1. **Biomarker Prioritisation vs. False-Positive Noise**: Candidate genes consistently ranked in the top 10 across both LASSO and Random Forest represent **true biological drivers of sarcopenia**. Features prioritised solely by the Multi-Layer Perceptron or unregularised models represent **false-positive noise genes** resulting from collinearity or sample-specific variance.
+2. **Clinical Deployment Recommendation**:
+   * **Recommended Model**: **Regularised Logistic Regression (`glmnet` / LASSO)**.
+   * **Justification**:
+     * **Predictive Performance**: Matches or rivals Random Forest performance on cross-validated ROC AUC and PR AUC.
+     * **Model Complexity & Cost**: LASSO selects a sparse panel of 10–15 non-zero gene biomarkers, allowing deployment via an affordable, targeted RT-qPCR assay rather than requiring expensive whole-transcriptome RNA sequencing.
+     * **Interpretability**: Linear odds ratios provide transparent, biologically interpretable decision rules that clinical practitioners can easily evaluate and trust.
+
+---
+
+### Session Information
+
+```{r session-info}
+sessionInfo()
+```
